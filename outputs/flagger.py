@@ -112,6 +112,14 @@ def segment_verdict(results):
         verdict = VERDICT_UNKNOWN
     else:
         verdict = VERDICT_NORMAL
+    # v1.14：位差法融合判决（实质删除∧双峰∧锚点背书）作为佐证附注进证据链；
+    # 不单独成票（与位差法工况分析同源大段集，避免双重计票），不影响结论档位。
+    sd = results.get("分段位差法")
+    fj = (sd.params or {}).get("融合判决") if sd is not None else None
+    if fj and fj.get("verdict") == "review" and fj.get("实质差异") \
+            and fj.get("锚点背书复审") and not fj.get("退化"):
+        ev["位差法融合判决"] = (f"复审删除 {fj['删除_m']:.3f} m 经三条件背书"
+                              f"（实质差异∧双峰∧锚点 {fj['锚点参照_m']:.3f} m 更贴近复审版）")
     return verdict, ev, sus
 
 

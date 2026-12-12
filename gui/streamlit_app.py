@@ -40,11 +40,12 @@ with st.sidebar:
                                  "纯展示旁路，不影响结算；用于算法探讨与误差溯源。")
     keep_inter = st.checkbox("保留中间文件(parquet)", value=False)
     seg_review = st.selectbox("位差法·段平均速度复审",
-                              ["auto 自动（默认）", "固定 5 mm/s", "固定 10 mm/s",
-                               "关闭（legacy 口径）"],
-                              help="合并大段后按整段平均速度复审：过快段疑为空落/滑移。默认自动模式下，"
-                                   "对照表与三联图同时并列输出「复审版」与「legacy 关闭版」两种口径，"
-                                   "由人工对照裁量；固定值或关闭则按手动口径。")
+                              ["fused 融合（默认）", "auto 自动", "固定 5 mm/s",
+                               "固定 10 mm/s", "关闭（legacy 口径）"],
+                              help="v1.14 默认 fused 融合：复审删除当且仅当「差异实质∧速度分布双峰∧"
+                                   "锚点法背书」三条件成立，否则保留 legacy 口径——单口径输出，"
+                                   "判决证据记 params/诊断图。auto 模式按双峰谷门限直接复审，并并列输出"
+                                   " legacy 对照口径；固定值或关闭则按手动口径。")
     st.caption("工况标识：算法只标识、不剔除扫孔/复钻（只读旁路，见结果页孔级横幅"
                "与「孔级工况标识.txt」）。")
     run_btn = st.button("运行", type="primary", disabled=not folder)
@@ -73,8 +74,9 @@ def worker(q, folder, mode, locked, plots, keep, engine_overrides, diag=False):
 if run_btn:
     mode = "locked" if direction.startswith("locked") else "auto"
     locked = "decrease" if "减小" in direction else "increase"
-    seg_v_max = {"auto 自动（默认）": "auto", "固定 5 mm/s": 5.0,
-                 "固定 10 mm/s": 10.0, "关闭（legacy 口径）": False}[seg_review]
+    seg_v_max = {"fused 融合（默认）": "fused", "auto 自动": "auto",
+                 "固定 5 mm/s": 5.0, "固定 10 mm/s": 10.0,
+                 "关闭（legacy 口径）": False}[seg_review]
     engine_overrides = {"分段位差法": {"seg_v_max": seg_v_max}}
     q = queue.Queue()
     th = threading.Thread(target=worker, args=(q, folder, mode, locked, make_plots,

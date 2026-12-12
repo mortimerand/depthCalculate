@@ -70,6 +70,9 @@ def _tier(disp, reach, n_avail, edf_reason=""):
 
 def build_table(seg_results: list) -> pd.DataFrame:
     """seg_results: [{meta, results: {方法名: DrillResult}}, ...] 按孔深排序。"""
+    # v1.14：fused 模式单口径输出，registry 不再产生「分段位差法·legacy」变体，
+    # 列按实际出现的方法动态生成（auto/固定门限模式下 legacy 并列列保留）。
+    methods = [m for m in METHODS if any(m in sr["results"] for sr in seg_results)]
     rows = []
     for sr in seg_results:
         meta, results = sr["meta"], sr["results"]
@@ -79,7 +82,7 @@ def build_table(seg_results: list) -> pd.DataFrame:
         row = {"孔段(m)": seg, "名义孔深(m)": nominal}
         vals = []
         warns = []
-        for m in METHODS:
+        for m in methods:
             r = results.get(m)
             v = r.total if r is not None else None
             if m in PRINCIPAL:
@@ -120,7 +123,7 @@ def build_table(seg_results: list) -> pd.DataFrame:
     def _agg(label, subset):
         agg = {"孔段(m)": label,
                "名义孔深(m)": round(sum(r["名义孔深(m)"] for r in subset), 4)}
-        for m in METHODS:
+        for m in methods:
             col = [r[f"{m}(m)"] for r in subset if r[f"{m}(m)"] is not None]
             tot = round(sum(col), 3) if col else None
             nom = agg["名义孔深(m)"]

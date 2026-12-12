@@ -172,6 +172,55 @@ def _resolve_seg_v_max(overrides, d, tsec, strokes):
     return v, "manual", {}
 
 
+def _fused_review(overrides, d, tsec, strokes):
+    """融合决策表（v1.14）：复审删除 当且仅当 实质差异 ∧ 双峰 ∧ 锚点背书复审。
+
+    三条件（实验依据 tests/experiment_fusion，25 段决策面干净分离）：
+      1. 实质差异：删除量 > max(fused_mat_pct% × legacy, fused_mat_abs)
+         —— 差异不实质时不做基于速度分布的删除；
+      2. 双峰：段平均速度对数直方图呈双峰（删除的速度学证据成立）；
+      3. 锚点背书：|锚点 − 复审版| < |锚点 − legacy|（独立引擎认同删除方向）。
+    无锚点参照（standalone 调用未注入 fused_anchor_ref_m）时退化为 auto
+    语义（按双峰谷门限复审），证据照常记录。
+
+    返回 (门限mm/s 或 None, "fused", info, fused_info)；verdict=legacy 时门限
+    为 None（保留全集，等价该段按 legacy 口径结算）。
+    """
+    thr, info = _auto_seg_v_max_mm_s(d, tsec, strokes)
+    anchor_ref = overrides.get("fused_anchor_ref_m")
+    mat_pct = float(overrides.get("fused_mat_pct", 3.0))
+    mat_abs = float(overrides.get("fused_mat_abs", 0.05))
+    legacy_m = review_m = 0.0
+    for a, b in strokes:
+        dt = float(tsec[b] - tsec[a])
+        net = float(d[a]) - float(d[b])
+        v = net / dt * 1000.0 if dt > 0 else np.inf
+        legacy_m += net
+        if v <= thr:
+            review_m += net
+    drop_m = legacy_m - review_m
+    mat = max(mat_pct / 100.0 * legacy_m, mat_abs)
+    material = drop_m > mat
+    bimodal = bool(info.get("bimodal"))
+    endorse = (None if anchor_ref is None
+               else abs(float(anchor_ref) - review_m) < abs(float(anchor_ref) - legacy_m))
+    fused_info = {"legacy_m": round(legacy_m, 4), "复审_m": round(review_m, 4),
+                  "评估门限mm_s": round(thr, 4),
+                  "删除_m": round(drop_m, 4), "实质阈值_m": round(mat, 4),
+                  "实质差异": bool(material), "双峰": bimodal,
+                  "锚点参照_m": (round(float(anchor_ref), 4) if anchor_ref is not None else None),
+                  "锚点背书复审": endorse}
+    if anchor_ref is None:
+        fused_info["verdict"] = "review"
+        fused_info["退化"] = "无锚点参照，按 auto 复审"
+        return thr, "fused", info, fused_info
+    if material and bimodal and endorse:
+        fused_info["verdict"] = "review"
+        return thr, "fused", info, fused_info
+    fused_info["verdict"] = "legacy"
+    return None, "fused", info, fused_info
+
+
 # ---------------- 主接口 ----------------
 def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
     res = DrillResult(method=METHOD_NAME)
@@ -204,9 +253,19 @@ def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
     strokes = merge_strokes(d, runs, P["eps"])
 
     # ---- 段平均速度复审（默认开启）：整段净速度过快的疑快落/空送/滑移段剔除 ----
+    # seg_v_max="fused"（v1.14，生产默认经 registry 注入）：融合决策表自动取舍
+    # 复审/legacy 口径，三条件证据记入 params["融合判决"]，单口径输出。
     strokes_pre_review = list(strokes)   # 诊断旁路：保留复审前完整大段集
-    vlim_mm_s, svm_mode, svm_info = _resolve_seg_v_max(overrides, d, tsec, strokes)
+    svm_req = overrides.get("seg_v_max", "auto")
+    fused_info = None
+    if isinstance(svm_req, str) and svm_req.lower() == "fused":
+        vlim_mm_s, svm_mode, svm_info, fused_info = _fused_review(
+            overrides, d, tsec, strokes)
+    else:
+        vlim_mm_s, svm_mode, svm_info = _resolve_seg_v_max(overrides, d, tsec, strokes)
     res.params.update({"seg_v_max_mm_s": vlim_mm_s, "seg_v_max_mode": svm_mode})
+    if fused_info is not None:
+        res.params["融合判决"] = fused_info
     dropped = []
     if vlim_mm_s is not None:
         vlim = vlim_mm_s / 1000.0
@@ -221,23 +280,31 @@ def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
         strokes = kept
     # ---- 孔内工况分析（只读标识，v1.12）：(P,N) 反相关优先，无通道退化为节奏特征 ----
     # 只标识、不剔除：本块不改变 strokes，结论挂 params 供对照表/孔级聚合使用。
+    # v1.14：输入改为「复审前全量 ∩ v≤工况上限」，与结算口径解耦——结算复审的
+    # 自动门限会把 3~5 mm/s 的扫孔签名段一并剔掉（38.6-44.4m 因此漏判），而
+    # 全量无过滤又让 >5 mm/s 的快落段污染 (P,N) 聚类门（16-22.5m 因此漏判）。
+    # 工况识别只看「物理上可能是钻进」的大段：快于工艺上限（默认 5 mm/s，同
+    # legacy 工艺先验，可用 cond_v_ceiling 覆盖）的不是钻进、不参与扫孔识别。
     from .contrast import analyze_conditions
-    if len(strokes) >= 2:
+    _cond_ceil = float(overrides.get("cond_v_ceiling", 5.0))
+    _st = [(a, b) for a, b in strokes_pre_review
+           if (d[a] - d[b]) / max(tsec[b] - tsec[a], 1e-9) * 1000.0 <= _cond_ceil]
+    if len(_st) >= 2:
         _v = np.array([max((d[a] - d[b]) / max(tsec[b] - tsec[a], 1e-9) * 1000.0, 1e-6)
-                       for a, b in strokes])
-        _gap = np.array([max(tsec[strokes[k + 1][0]] - tsec[strokes[k][1]], 0.0)
-                         for k in range(len(strokes) - 1)] + [0.0])
-        _dur = np.array([max(tsec[b] - tsec[a], 1e-9) for a, b in strokes])
+                       for a, b in _st])
+        _gap = np.array([max(tsec[_st[k + 1][0]] - tsec[_st[k][1]], 0.0)
+                         for k in range(len(_st) - 1)] + [0.0])
+        _dur = np.array([max(tsec[b] - tsec[a], 1e-9) for a, b in _st])
         _feat2 = (_gap / _dur)                       # 间隙停顿/下给时长 = 往复占空
-        _feed = np.array([max(d[a] - d[b], 0.0) for a, b in strokes])
+        _feed = np.array([max(d[a] - d[b], 0.0) for a, b in _st])
         # 有 Pressure/Rotation 通道时启用 (P,N) 反相关模式（扫孔=带压慢转拖曳），
         # 否则退化为节奏模式（v, 间隙比）
         _n_rot = None
         if df["Pressure"].notna().any() and df["Rotation"].notna().any():
             _Pv = df["Pressure"].values
             _Nv = df["Rotation"].values
-            _n_rot = np.array([np.median(_Nv[a:b + 1]) for a, b in strokes])
-            _feat2 = np.array([np.median(_Pv[a:b + 1]) for a, b in strokes])  # 压力中位
+            _n_rot = np.array([np.median(_Nv[a:b + 1]) for a, b in _st])
+            _feat2 = np.array([np.median(_Pv[a:b + 1]) for a, b in _st])  # 压力中位
         _an = analyze_conditions(_v, _feat2, _feed, n_rot=_n_rot,
                                  collect_diag=collect_diag)
         res.params["工况分析"] = _an
@@ -265,7 +332,8 @@ def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
             "slow_lo_mm_s": P["slow_lo"] * 1000,
             "slow_hi_mm_s": P["slow_hi"] * 1000,
             "moving_hist": A.get("moving_hist"),
-            "seg_v_max": {"mode": svm_mode, "thr_mm_s": vlim_mm_s, **svm_info},
+            "seg_v_max": {"mode": svm_mode, "thr_mm_s": vlim_mm_s, **svm_info,
+                          **({"fused": fused_info} if fused_info else {})},
             "strokes": stroke_rows,
         }
 
@@ -325,17 +393,36 @@ def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
         drop_m = float(sum(d[a] - d[b] for a, b, _ in dropped))
         n_ratio = len(dropped) / max(len(strokes) + len(dropped), 1)
         m_ratio = drop_m / max(total + drop_m, 1e-9)
-        warns.append(f"段平均速度复审剔除 {len(dropped)} 段(>{vlim_mm_s:.1f} mm/s, 共 "
-                     f"{drop_m:.3f} m, 占 {m_ratio:.0%}): 疑快速空落/滑移/复钻；"
-                     f"若属正常快钻进，请关闭复审或调高 seg_v_max")
+        if fused_info is not None and fused_info.get("verdict") == "review" \
+                and not fused_info.get("退化"):
+            warns.append(f"融合判决执行复审剔除 {len(dropped)} 段(>{vlim_mm_s:.1f} mm/s, 共 "
+                         f"{drop_m:.3f} m, 占 {m_ratio:.0%}): 实质差异∧双峰∧锚点背书三条件成立，"
+                         f"疑快速空落/滑移/复钻；若属正常快钻进，请关闭复审或调高 seg_v_max")
+        else:
+            warns.append(f"段平均速度复审剔除 {len(dropped)} 段(>{vlim_mm_s:.1f} mm/s, 共 "
+                         f"{drop_m:.3f} m, 占 {m_ratio:.0%}): 疑快速空落/滑移/复钻；"
+                         f"若属正常快钻进，请关闭复审或调高 seg_v_max")
         if n_ratio > 0.30 or m_ratio > 0.30:
             warns.append(f"复审剔除占比过高(段数 {n_ratio:.0%}/米数 {m_ratio:.0%}): "
                          f"疑门限过激或该孔存在大量复钻空送，结果须人工复核")
+    if fused_info is not None and fused_info.get("verdict") == "legacy" \
+            and fused_info.get("删除_m", 0) > 0:
+        gates = []
+        if not fused_info["实质差异"]:
+            gates.append(f"删除量 {fused_info['删除_m']:.3f} m 未达实质阈值 "
+                         f"{fused_info['实质阈值_m']:.3f} m")
+        if not fused_info["双峰"]:
+            gates.append("速度分布非双峰")
+        if fused_info["锚点背书复审"] is False:
+            gates.append(f"锚点法({fused_info['锚点参照_m']:.3f} m)不背书复审口径")
+        warns.append(f"融合判决保留 legacy 口径（不执行速度分布删除）：{'；'.join(gates)}")
     res.health["metrics"] = {
         "平缓段时长占比": round(100 * cover, 1),
         "采样规则性(P95/median-1)": round(dt_irr, 2),
         "候选段数": len(runs), "钻进大段数": len(strokes),
-        "段平均速度复审": ("关闭" if vlim_mm_s is None else f"{vlim_mm_s:.1f} mm/s({svm_mode})"),
+        "段平均速度复审": (("关闭" if svm_mode == "off" else f"融合→{fused_info['verdict']}({svm_mode})")
+                        if vlim_mm_s is None
+                        else f"{vlim_mm_s:.1f} mm/s({svm_mode})"),
         "复审剔除段数": len(dropped),
         "复审剔除m": round(float(sum(d[a] - d[b] for a, b, _ in dropped)), 3),
         "复审剔除占比": (round(len(dropped) / max(len(strokes) + len(dropped), 1), 3)
@@ -343,6 +430,13 @@ def compute(df: pd.DataFrame, meta: dict, **overrides) -> DrillResult:
         "(参考)全记录累计下行m": round(gross_down, 3),
         # 往复冗余度（位移可算的扫孔代理信号，v1.12.1）：总下行/净值，干净孔 ≈1.0~1.1
         "往复冗余度(总下行/净值)": round(gross_down / max(total, 1e-6), 2),
+        # 大段全量/名义冗余度（v1.14，为压力门控冗余度预留的 params 接口）：
+        # 复审前大段合计 / 名义孔深；干净孔 ≈0.94~1.3，扫孔孔段 ≫1（实验见
+        # tests/experiment_roundtrip）。判读前提：文件覆盖与标称段一致。
+        **({"往复冗余度(大段全量/名义)": round(
+            sum(float(d[a] - d[b]) for a, b in strokes_pre_review)
+            / float(meta["nominal_depth"]), 3)}
+           if meta.get("nominal_depth") else {}),
     }
     res.health["warnings"] = warns
     res.notes = "保守净值口径；结果≠孔深，复钻取心重复计深须班报核销"

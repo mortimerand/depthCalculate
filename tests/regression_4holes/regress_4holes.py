@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""4 孔 23 段恒等回归（v1.12.2 起）：改代码后验证结算路径零变化。
+"""4 孔 23 段恒等回归（v1.12.2 起；v1.14 基线）：改代码后验证结算路径零变化。
 
 比对新管道在三干净孔（KZK89 13 段 / KZK43 9 段 / KZK48 1 段）上
 逐段三引擎孔深与基线 CSV 的恒等性（容差 0.001 m），并复核
@@ -16,8 +16,10 @@ JJDQXZK02 两段的工况标识指纹（分段/孔级档位 + 嫌疑进尺 + 转
     <根目录>/JJDQXZK02/JJDQXZK02(16-22.5m)_data.csv ...
 
 门禁: 退出码 0 = 全部恒等；非 0 = 存在偏离，先查 diff 再合入。
-注意: 本回归冻结的是 v1.12.1 输出。有意变更口径（如复审门限、
-聚合规则、参数常量）时须先更新基线 CSV 并在 README 变更说明中声明。
+注意: 本回归冻结 v1.14 输出（位差法 fused 融合口径，14 段较 v1.12.1
+有意变更 ≤0.211 m；JJD 位差法孔深随 _seg_review_fallback 退役变更；
+锚点/EDF 与 v1.12.1 恒等）。有意变更口径时须先更新基线 CSV 并在
+README 变更说明中声明。
 """
 
 import os
@@ -56,7 +58,7 @@ def main():
     fails = []
 
     # ---- 1) 干净孔 23 段: 三引擎孔深恒等 ----
-    base = pd.read_csv(os.path.join(HERE, "基线_4孔23段_v1.12.1.csv"))
+    base = pd.read_csv(os.path.join(HERE, "基线_4孔23段_v1.14.csv"))
     for hole in CLEAN_HOLES:
         hdir = os.path.join(data_root, hole)
         if not os.path.isdir(hdir):
@@ -90,7 +92,7 @@ def main():
 
     # ---- 2) JJDQXZK02 工况标识指纹 ----
     jj_dir = os.path.join(data_root, "JJDQXZK02")
-    jj_base_path = os.path.join(HERE, "基线_JJDQXZK02_工况指纹_v1.12.1.csv")
+    jj_base_path = os.path.join(HERE, "基线_JJDQXZK02_工况指纹_v1.14.csv")
     if os.path.isdir(jj_dir) and os.path.exists(jj_base_path):
         jj_base = pd.read_csv(jj_base_path)
         seg_results = []

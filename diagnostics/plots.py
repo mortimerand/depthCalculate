@@ -101,19 +101,33 @@ def _panel_segdiff(df, meta, res, out_png):
             cnt, _ = np.histogram(vv, bins=edges)
             _log_hist_ax(ax2, edges, cnt, color,
                          label=f"{sub['判决'].iloc[0]} {len(sub)} 段", alpha=0.6)
-    if svm.get("thr_valley") is not None and svm.get("mode") == "auto":
+    if svm.get("thr_valley") is not None and svm.get("mode") in ("auto", "fused"):
         ax2.axvline(svm["thr_valley"], color="tab:blue", ls="--", lw=1.0,
                     label=f"双峰谷 {svm['thr_valley']:.2f}")
-    if svm.get("thr_box") is not None and svm.get("mode") == "auto":
+    if svm.get("thr_box") is not None and svm.get("mode") in ("auto", "fused"):
         ax2.axvline(min(svm["thr_box"], 300), color="tab:orange", ls="--", lw=1.0,
                     label=f"Tukey fence {svm['thr_box']:.2f}")
     if thr is not None:
         ax2.axvline(thr, color="tab:red", lw=1.8,
                     label=f"生效门限 {thr:.2f} mm/s ({svm.get('mode')})")
+    fused = svm.get("fused")
+    fused_txt = ""
+    if fused:
+        gates = (f"实质{'✓' if fused['实质差异'] else '✗'} "
+                 f"双峰{'✓' if fused['双峰'] else '✗'} "
+                 f"锚点背书{'✓' if fused['锚点背书复审'] else '✗'}")
+        verdict_cn = "执行复审删除" if fused["verdict"] == "review" else "保留 legacy（不删）"
+        if fused.get("退化"):
+            verdict_cn += "·无锚点参照退化auto"
+        thr_eval = fused.get("评估门限mm_s")
+        if fused["verdict"] == "legacy" and thr_eval is not None:
+            ax2.axvline(thr_eval, color="tab:red", lw=1.2, ls=":",
+                        label=f"评估门限 {thr_eval:.2f}（未生效）")
+        fused_txt = f"｜融合判决: {verdict_cn} [{gates}]"
     ax2.set_xlabel("大段平均速度 (mm/s，对数轴)")
     ax2.set_ylabel("段数")
     ax2.set_title(f"① 段速分布与复审门限：剔 {len(dropped)} 段共 {drop_m:.3f} m"
-                  f"（门限=双峰谷∩Tukey，截断3~20）", fontsize=10)
+                  f"（门限=双峰谷∩Tukey，截断3~20）{fused_txt}", fontsize=10)
     ax2.legend(fontsize=8)
     ax2.grid(alpha=0.3)
 
@@ -128,6 +142,9 @@ def _panel_segdiff(df, meta, res, out_png):
     if thr is not None:
         ax3.axvline(thr, color="tab:red", lw=1.5, ls="--",
                     label=f"门限 {thr:.2f} mm/s")
+    elif fused and fused.get("评估门限mm_s") is not None:
+        ax3.axvline(fused["评估门限mm_s"], color="tab:red", lw=1.2, ls=":",
+                    label=f"评估门限 {fused['评估门限mm_s']:.2f}（融合未生效）")
     ax3.set_xscale("log")
     ax3.set_xlabel("大段平均速度 (mm/s，对数轴)")
     ax3.set_ylabel("大段净进尺 (m)")
